@@ -26,11 +26,16 @@ WITH
                                120,
                                0.3333,
                                0.8323,
-                               40,
-                               0.030)) AS t(slow_mover_qty_wk, medium_mover_qty_wk, conversion_ratio,
-                                            transport_time_repl_buffer_and_back, fill_rate_rc_buffer_to_repl,
-                                            volume_rc,
-                                            salary_cost_shopper, storage_cost_eur_m3_hour)
+                               17.85,
+                               0.0372,
+                               0.10)) AS t(slow_mover_qty_wk, medium_mover_qty_wk,
+                                           conversion_ratio,
+                                           transport_time_repl_buffer_and_back,
+                                           fill_rate_rc_buffer_to_repl,
+                                           volume_rc,
+                                           salary_cost_shopper,
+                                           storage_cost_eur_m3_hour,
+                                           cost_of_unavailible_per_case)
                 ),
 
   promotion_type_article_level AS (
@@ -335,21 +340,25 @@ WITH
                   -- fto.key_order_week,
                   cflw.campaign_synthetic_key,
                   cflw.site_local_id,
-                  COUNT(DISTINCT fto.key_delivery)                         AS number_of_deliveries_containing_promo_article,
+                  COUNT(DISTINCT fto.key_delivery)                                 AS number_of_deliveries_containing_promo_article,
                   DIV0NULL(SUM(fto.post_del_promo_qty),
-                           number_of_deliveries_containing_promo_article)  AS commonality,
+                           number_of_deliveries_containing_promo_article)          AS commonality,
+                  COALESCE(MAX((uap.number_of_unavailable_customers) *
+                               (pa.cost_of_unavailible_per_case)),
+                           0)                                                      AS reputational_cost_of_unavailibility_eur,
                   COALESCE(
                     ROUND(MAX(uap.number_of_unavailable_customers) * commonality * ANY_VALUE(pa.conversion_ratio), 0),
-                    0)                                                     AS campaign_unavailable_qty,
-                  SUM(fto.post_del_promo_qty)                              AS campaign_art_promo_sales_qty,
-                  COALESCE(SUM(fto.supplier_promo_contribution_amount), 0) AS campaign_art_supplier_contribution_eur,
-                  SUM(fto.front_margin_promo)                              AS campaign_art_promo_front_margin_eur,
+                    0)                                                             AS campaign_unavailable_qty,
+                  SUM(fto.post_del_promo_qty)                                      AS campaign_art_promo_sales_qty,
+                  COALESCE(SUM(fto.supplier_promo_contribution_amount), 0)         AS campaign_art_supplier_contribution_eur,
+                  SUM(fto.front_margin_promo)                                      AS campaign_art_promo_front_margin_eur,
                   campaign_art_promo_front_margin_eur +
-                  campaign_art_supplier_contribution_eur                   AS campaign_art_promo_gross_margin_eur,
+                  campaign_art_supplier_contribution_eur                           AS campaign_art_promo_gross_margin_eur,
                   DIV0NULL(campaign_art_promo_gross_margin_eur,
-                           campaign_art_promo_sales_qty)                   AS campaign_art_promo_gross_margin_per_item_eur,
+                           campaign_art_promo_sales_qty)                           AS campaign_art_promo_gross_margin_per_item_eur,
                   ROUND(campaign_unavailable_qty * campaign_art_promo_gross_margin_per_item_eur,
-                        1)                                                 AS campaign_art_lost_margin_eur --> unconstrained demand (campaign total)
+                        1)                                                         AS campaign_art_lost_margin_eur, --> unconstrained demand (campaign total)
+                  DIV0NULL(campaign_art_lost_margin_eur, campaign_unavailable_qty) AS campaign_art_lost_margin_per_item_eur
                 FROM campaign_first_and_last_week AS cflw
                   INNER JOIN dim.dm_article AS dma
                              ON dma.article_id = cflw.article_id
@@ -457,24 +466,26 @@ WITH
                 SELECT
                   cow.article_id,
                   cow.campaign_synthetic_key,
-                  cow.site_local_id,                                                             -- per-site windows
+                  cow.site_local_id,                                                                     -- per-site windows
                   -- supplier‐funded promo window
                   cow.first_week_of_promo_campaign,
                   cow.last_week_of_promo_campaign,
-                  -- SPACE windows (for Space Costs KPI):
+                  -- SPACE windows:
                   -- 3 window dates exist for 2 different windows. In which the window_transition_space is the end date of the first window and the begin date of the second window.
-                  dmd_first_week_promo_campaign.week_start_date - 14 AS window_start_space,      -- begin date of first window space cost KPI
-                  dmd_last_week_promo_campaign.week_start_date + 6   AS window_transition_space, -- end_date of first window, start date of second window space cost KPI
-                  dmd_end_of_space_window.week_start_date            AS window_end_space,        -- end date of second window space cost KPI
-                  -- EXTENSION window:
-                  -- first day after supplier-funded promo ends --> week_start_date is the monday of the last week promo campaign, so +7 is first day of promo extension window
-                  dmd_start_extension.week_start_date + 7            AS window_start_extension,
-                  dmd_end_extension.week_start_date                  AS window_end_extension,
+                  dmd_first_week_promo_campaign.week_start_date - 14   AS window_start_space,            -- begin date of first window space cost KPI
+                  dmd_last_week_promo_campaign.week_start_date + 6     AS window_transition_space,       -- end_date of first window, start date of second window space cost KPI
+                  dmd_end_of_space_window.week_start_date              AS window_end_space,              -- end date of second window space cost KPI
+                  -- EXTENSION windows:
+                  dmd_start_extension.week_start_date + 7              AS window_start_extension,        -- +7 to have the window start on the monday after the last promo week
+                  dmd_end_extension.week_start_date                    AS window_end_extension,
+                  -- Extension fallback windows (4-weeks of regular sales if expected_base_sales_qty is zero)
+                  (dmd_first_week_promo_campaign.week_start_date - 30) AS window_start_regular_fallback, -- -30 to have 4 full weeks before the promo starts
+                  (dmd_first_week_promo_campaign.week_start_date - 2)  AS window_end_regular_fallback,   -- -2 because the promo is communicated on sunday, day before the promo starts, which has influence on the regular sales on sunday.
                   -- WASTE windows:
-                  dmd_start_waste_reg_in_out.week_start_date + 7     AS window_start_waste_regular_in_out,
-                  dmd_start_waste_bbd.week_start_date                AS window_start_waste_bbd,
-                  dmd_end_waste_in_out.week_start_date               AS window_end_waste_in_out,
-                  dmd_end_waste_regular_bbd.promo_week_start_date    AS window_end_waste_regular_bbd
+                  dmd_start_waste_reg_in_out.week_start_date + 7       AS window_start_waste_regular_in_out,
+                  dmd_start_waste_bbd.week_start_date                  AS window_start_waste_bbd,
+                  dmd_end_waste_in_out.week_start_date                 AS window_end_waste_in_out,
+                  dmd_end_waste_regular_bbd.promo_week_start_date      AS window_end_waste_regular_bbd
                 FROM extension_and_clearing_cutoff_week AS cow
                   INNER JOIN dim.dm_date AS dmd_end_waste_regular_bbd
                              ON cow.next_regular_po_inbound_date = dmd_end_waste_regular_bbd.key_date
@@ -498,7 +509,24 @@ WITH
                              ON cow.first_week_of_promo_campaign = dmd_start_waste_bbd.key_week
                 ),
 
-  -- Step 12 D: Calculating the expected sales if promo extension did not take place using the base_cu algorithm to calculate this.
+  -- Step 12 D.1: For every prp_promotion_id we need to identify the anchor week of the promo extension, this is the first week of the promo extension
+  prp_anchor_week AS (
+                SELECT
+                  pta.prp_promotion_id,
+                  MIN(dw.key_week)        AS promo_key_week,
+                  MIN(dw.week_start_date) AS promo_week_start_date
+                FROM promotion_type_article_level pta
+                  JOIN dim.dm_promotion dp
+                       ON dp.promotion_id = pta.prp_promotion_id
+                  JOIN dim.dm_date d
+                       ON d.date BETWEEN dp.promo_activation_date AND dp.promo_termination_date
+                  JOIN dim.dm_week dw
+                       ON dw.key_week = d.key_week
+                WHERE pta.promotion_type = 'Extended' -- fallback is only needed for extended promos, clearing promos have no regular sales
+                GROUP BY pta.prp_promotion_id
+                ),
+
+  -- Step 12 D.2: Calculating the expected sales if promo extension did not take place using the base_cu algorithm to calculate this.
   promo_extension_base_sales_qty_estimate AS (
                 SELECT
                   badr.article_id      AS article_id,
@@ -518,6 +546,34 @@ WITH
                 GROUP BY badr.article_id, badr.site_id, pta.prp_promotion_id
                 ),
 
+  -- Step 12 D.3: Calculating the average regular sales in the 4 weeks before the promo started, this is used as fallback if expected_base_sales_qty is zero
+  regular_sales_fallback_4w_prp AS (
+                SELECT
+                  pta.prp_promotion_id,
+                  dma.article_id,
+                  ds.site_local_id,
+                  SUM(fto.post_del_regular_qty)       AS total_regular_qty_4w,
+                  SUM(fto.post_del_regular_qty) / 4.0 AS avg_weekly_regular_qty_4w
+                FROM promotion_type_article_level AS pta
+                  INNER JOIN prp_anchor_week AS paw
+                             ON paw.prp_promotion_id = pta.prp_promotion_id
+                  INNER JOIN dim.dm_article AS dma
+                             ON dma.article_id = pta.article_id
+                  INNER JOIN dim.ft_orderline AS fto
+                             ON fto.key_article = dma.key_article
+                  INNER JOIN dim.dm_site AS ds
+                             ON ds.key_site = fto.key_fc AND ds.site_type = 'FC'
+                  INNER JOIN dim.dm_order AS o
+                             ON o.key_order = fto.key_order AND o.order_actual = 'yes'
+                  INNER JOIN dim.dm_customer AS c
+                             ON c.key_customer = fto.key_customer AND c.cust_internal = 'no'
+                  INNER JOIN dim.dm_date AS dd
+                             ON dd.key_date = fto.key_delivery_date
+                WHERE pta.promotion_type = 'Extended' -- No clearing, as clearing promo has no regular sales
+                  AND dd.date BETWEEN (paw.promo_week_start_date - 56) AND (paw.promo_week_start_date - 28)
+                  AND fto.post_del_regular_qty > 0
+                GROUP BY pta.prp_promotion_id, dma.article_id, ds.site_local_id
+                ),
 
   -- Step 12 E: Calculating the KPIs needed to calculate the costs of the (first part of the) promo extension cost: 'The extended promo's' and the second part: 'The clearing promo's'.
   -- This CTE shows the extended cost per prp_promotion_id, article_id, site_id (a prp_promotion_id is unique per week of extension)
@@ -530,13 +586,14 @@ WITH
                     dp.promo_activation_date)                   AS promo_extension_start_date,
                   SUM(
                     fto.post_del_promo_qty)                     AS promo_sales_qty,
-                  -- we need to make sure that the expected_base_sales_qty is equal or smaller than promo sales qty
-                  -- as we could make a mistake in estimating the base_sales_qty, so new is --> _expected_base_sales_qty
-                  LEAST(
-                    COALESCE(ANY_VALUE(
-                               pebsqe.expected_base_sales_qty), 0),
-                    promo_sales_qty)                            AS _expected_base_sales_qty,
-                  ANY_VALUE(pebsqe.expected_base_sales_qty) AS expected_base_sales_qty, -- for sanity check
+                  -- we need to make sure that the expected_base_sales_qty is equal or smaller than promo sales qty, if base.cu is zero we take AVG of last 4 weeks regular sales as fallback
+                  -- as we could make a mistake in estimating the base_sales_qty, so new is --> _expected_base_sales_qty, which is the better version of expected_base_sales_qty
+                  AVG(rsf.avg_weekly_regular_qty_4w)            AS avg_weekly_regular_qty_4w,
+                  LEAST(ANY_VALUE(IFF(pebsqe.expected_base_sales_qty < 1.5, rsf.avg_weekly_regular_qty_4w,
+                                      pebsqe.expected_base_sales_qty)),
+                        SUM(fto.post_del_promo_qty))            AS _expected_base_sales_qty,
+                  ANY_VALUE(
+                    pebsqe.expected_base_sales_qty)             AS expected_base_sales_qty,         -- for sanity check
                   SUM(
                     fto.post_del_net_sales_promo_amount)        AS promo_post_del_net_sales_eur,
                   SUM(
@@ -544,8 +601,10 @@ WITH
                   promo_post_del_net_sales_eur - purchase_price AS front_margin_promo_eur,          --> absolute value, promotion, article, site
                   front_margin_promo_eur + SUM(
                     fto.post_del_discount_amount)               AS front_margin_regular_eur,
-                  front_margin_promo_eur / promo_sales_qty      AS promo_front_margin_per_item_eur,
-                  front_margin_regular_eur / promo_sales_qty    AS regular_front_margin_per_item_eur,
+                  front_margin_promo_eur /
+                  promo_sales_qty                               AS promo_front_margin_per_item_eur,
+                  front_margin_regular_eur /
+                  promo_sales_qty                               AS regular_front_margin_per_item_eur,
                   IFF(
                     ANY_VALUE(
                       pta.promotion_type) = 'Extended',
@@ -579,10 +638,14 @@ WITH
                   INNER JOIN promotion_type_article_level AS pta
                              ON pta.prp_promotion_id = dp.promotion_id
                                AND pta.article_id = dma.article_id
-                  INNER JOIN promo_extension_base_sales_qty_estimate AS pebsqe
+                  LEFT JOIN promo_extension_base_sales_qty_estimate AS pebsqe
                             ON pebsqe.prp_promotion_id = dp.promotion_id
                               AND pebsqe.article_id = dma.article_id
                               AND pebsqe.site_id = df.fc_local_id
+                  LEFT JOIN regular_sales_fallback_4w_prp AS rsf
+                            ON rsf.prp_promotion_id = dp.promotion_id
+                              AND rsf.article_id = dma.article_id
+                              AND rsf.site_local_id = df.fc_local_id
                 WHERE fto.post_del_promo_qty > 0
                   AND dd.date BETWEEN dp.promo_activation_date AND dp.promo_termination_date
                   AND pta.promotion_type IN ('Extended', 'Clearing')
@@ -601,7 +664,8 @@ WITH
                     peck.clearing_promo_cost_per_prp_week) AS clearing_promo_cost_per_campaign,
                   -- After a promo extended promo takes place until the buffer stock is below 30 days of stock (based on expected sales qty).
                   -- So all sales during this extension have a shares of cost which is: total extended cost / total sales during extension (same goes for clearing)
-                  SUM(peck.promo_sales_qty)                AS total_promo_extension_and_clearing_sales_qty
+                  SUM(
+                    peck.promo_sales_qty)                  AS total_promo_extension_and_clearing_sales_qty
                 FROM campaign_extension_clearing_waste_window_dates AS cod
                   -- Extended promo and clearing promo has the same window as waste, the in/out ends quicker as most of the times it's maximum a week of clearing.
                   -- However there are exceptions, and by following the extended promo window these exceptions are captured.
@@ -611,9 +675,7 @@ WITH
                               AND peck.site_id = cod.site_local_id
                               AND
                                peck.promo_extension_start_date BETWEEN cod.window_start_extension AND cod.window_end_extension
-                GROUP BY cod.article_id,
-                         cod.campaign_synthetic_key,
-                         cod.site_local_id
+                GROUP BY cod.article_id, cod.campaign_synthetic_key, cod.site_local_id
                 ),
 
   -- Step 13: Calculation of the Waste cost KPI
@@ -899,8 +961,7 @@ WITH
                   LEFT JOIN buffer_stock_daily AS bsd
                             ON bsd.article_id = cod.article_id
                               AND bsd.site_local_id = cod.site_local_id
-                              AND bsd.stock_date = dd.date
-                                       -- hard 1-year cap starting at transition day (first day after SF promo)
+                              AND bsd.stock_date = dd.date  -- hard 1-year cap starting at transition day (first day after SF promo)
                 ),
 
   -- 15 B.2: The effective end date is the final date until which overstock is counted for space cost after a certain campaign/site
@@ -955,9 +1016,15 @@ WITH
                   pa.storage_cost_eur_m3_hour                                       AS storage_cost_eur_per_m3_hour,
                   -- cost per article per day
                   ((dma.art_volume_mm3 / 1e9) * pa.storage_cost_eur_m3_hour * 24.0) AS space_cost_eur_per_cu_day,
-                  -- final KPI
-                  ROUND(((total_buffer_time_days_after + total_buffer_time_days_during) * 24) * (
-                    dma.art_volume_mm3 / 1e9) * pa.storage_cost_eur_m3_hour, 2)     AS space_cost_eur_per_campaign
+                  -- final KPI (NEW: making sure if there's no overstock, no cost are calculated)
+                  ROUND(
+                    IFF(
+                      COALESCE(bth_during.total_buffer_time_days_during, 0) = 0,
+                      0,
+                      ((COALESCE(bth_after.total_buffer_time_days_after, 0)
+                        + COALESCE(bth_during.total_buffer_time_days_during, 0)) * 24)
+                        * (dma.art_volume_mm3 / 1e9) * pa.storage_cost_eur_m3_hour
+                    ), 2)                                                           AS space_cost_eur_per_campaign
                 FROM kpi_handling_cost AS hc -- key driver (includes all campaigns/sites)
                   LEFT JOIN buffer_time_hours_after_promo AS bth_after
                             ON bth_after.campaign_synthetic_key = hc.campaign_synthetic_key
@@ -1032,58 +1099,59 @@ WITH
 
 SELECT
   cflw.article_id,
-  ANY_VALUE(cflw.first_week_of_promo_campaign)                                         AS key_week,
-  cflw.campaign_synthetic_key                                                          AS campaign_id,
-  IFF(GROUPING(cflw.site_local_id) = 1, 'ALL', cflw.site_local_id)                     AS site_id,
-  -- cflw.site_local_id                                              AS site_id,
-  ANY_VALUE(dma.art_brand_name)                                                        AS brand_name,
-  ANY_VALUE(dma.art_supply_chain_name)                                                 AS article_name,
-  ANY_VALUE(dma.art_temperature_zone)                                                  AS temperature_zone,
+  ANY_VALUE(cflw.first_week_of_promo_campaign)                     AS key_week,
+  cflw.campaign_synthetic_key                                      AS campaign_id,
+  IFF(GROUPING(cflw.site_local_id) = 1, 'ALL', cflw.site_local_id) AS site_id,
+  ANY_VALUE(dma.art_brand_name)                                    AS brand_name,
+  ANY_VALUE(dma.art_supply_chain_name)                             AS article_name,
+  ANY_VALUE(dma.art_temperature_zone)                              AS temperature_zone,
   MAX(dma.art_freshness_guarantee_supplier_day_count -
-      dma.art_freshness_guarantee_store_day_count)                                     AS best_before_date,
-  ANY_VALUE(pp4wa.mover_category)                                                      AS mover_category,
-  ANY_VALUE(pac.assortment_continuity)                                                 AS assortment_continuity,
-  ROUND(SUM(lmc.campaign_art_lost_margin_eur), 2)                                      AS campaign_article_lost_margin_eur, --> absolute lost margin in the promo week
-  ROUND(AVG(lmc.campaign_art_promo_gross_margin_per_item_eur), 2)                      AS lost_margin_cost_per_cu_eur,      --> lost margin per item in the promo week
-  SUM(hc.overstock_cu_day_1)                                                           AS overstock_cu_day_1,
-  ROUND(SUM(ecc.extended_promo_cost_per_campaign), 2)                                  AS campaign_extended_promo_cost_eur,
-  ROUND(DIV0NULL((SUM(ecc.extended_promo_cost_per_campaign)), (SUM(hc.overstock_cu_day_1))),
-        2)                                                                             AS extended_promo_cost_per_cu_eur,
-  ROUND(SUM(ecc.clearing_promo_cost_per_campaign), 2)                                  AS campaign_clearing_promo_cost_eur,
-  ROUND(DIV0NULL((SUM(ecc.clearing_promo_cost_per_campaign)), (SUM(hc.overstock_cu_day_1))),
-        2)                                                                             AS clearing_promo_cost_per_cu_eur,
-  ROUND(SUM(wc.waste_cost_eur), 2)                                                     AS campaign_waste_cost_eur,
-  ROUND(AVG(mert.cogs_eur_per_cu), 2)                                                  AS waste_cost_eur_per_cu_eur,
-  ROUND(SUM(hc.handling_cost_eur_per_campaign), 2)                                     AS campaign_handling_cost_eur,
-  ROUND(AVG(ttc.handling_cost_eur_per_cu), 2)                                          AS handling_cost_eur_per_cu_eur,
-  ROUND(SUM(sc.space_cost_eur_per_campaign), 2)                                        AS campaign_space_cost_eur,
-  ROUND(AVG(sc.space_cost_eur_per_cu_day), 2)                                          AS space_cost_per_day_cu_eur,
-  ANY_VALUE(sc.days_of_stock_after_promo)                                              AS days_of_stock_after_promo,
-  ROUND(AVG(mert.mert_days_per_cu), 2)                                                 AS mert_days_per_cu,
+      dma.art_freshness_guarantee_store_day_count)                 AS best_before_date,
+  ANY_VALUE(pp4wa.mover_category)                                  AS mover_category,
+  ANY_VALUE(pac.assortment_continuity)                             AS assortment_continuity,
+  COALESCE(ROUND(SUM(lmc.campaign_art_lost_margin_eur), 2), 0)     AS campaign_article_lost_margin_eur,             --> absolute lost margin in the promo week
+  COALESCE(ROUND(AVG(lmc.campaign_art_promo_gross_margin_per_item_eur), 2),
+           0)                                                      AS campaign_art_promo_gross_margin_per_item_eur, --> this is just the margin per item in the promo week
+  COALESCE(ROUND(AVG(lmc.campaign_art_lost_margin_per_item_eur), 2),
+           0)                                                      AS lost_margin_cost_per_cu_eur,                  --> lost margin per item in the promo week, based on unavailable qty (so no unavailable means 0cts per item)
+  COALESCE(ROUND(SUM(lmc.campaign_unavailable_qty), 2), 0)         AS campaign_unavailable_qty,                     
+  COALESCE(ROUND(SUM(lmc.campaign_art_promo_sales_qty), 2), 0)     AS campaign_promo_sales_qty,                     
+  COALESCE(ROUND(SUM(lmc.campaign_art_promo_gross_margin_eur), 2),
+           0)                                                      AS campaign_promo_gross_margin_eur,              
+  COALESCE(SUM(hc.overstock_cu_day_1), 0)                          AS overstock_cu_day_1,
+  COALESCE(ROUND(SUM(ecc.extended_promo_cost_per_campaign), 2), 0) AS campaign_extended_promo_cost_eur,
+  COALESCE(ROUND(DIV0NULL((SUM(ecc.extended_promo_cost_per_campaign)), (SUM(hc.overstock_cu_day_1))),
+                 2),
+           0)                                                      AS extended_promo_cost_per_cu_eur,
+  COALESCE(ROUND(SUM(ecc.clearing_promo_cost_per_campaign), 2), 0) AS campaign_clearing_promo_cost_eur,
+  COALESCE(ROUND(DIV0NULL((SUM(ecc.clearing_promo_cost_per_campaign)), (SUM(hc.overstock_cu_day_1))),
+                 2),
+           0)                                                      AS clearing_promo_cost_per_cu_eur,
+  COALESCE(ROUND(SUM(wc.waste_cost_eur), 2), 0)                    AS campaign_waste_cost_eur,
+
+  COALESCE(ROUND(DIV0NULL((SUM(wc.waste_cost_eur)), (SUM(hc.overstock_cu_day_1))), 2),
+           0)                                                      AS waste_cost_eur_per_cu_eur,                    --> Divided by overstock at day +1 after SF promo
+
+  COALESCE(ROUND(SUM(hc.handling_cost_eur_per_campaign), 2), 0)    AS campaign_handling_cost_eur,
+  COALESCE(ROUND(DIV0NULL((SUM(hc.handling_cost_eur_per_campaign)), (SUM(hc.overstock_cu_day_1))), 2),
+           0)                                                      AS handling_cost_eur_per_cu_eur,                 --> Divided by overstock at day +1 after SF promo
+  COALESCE(ROUND(SUM(sc.space_cost_eur_per_campaign), 2), 0)       AS campaign_space_cost_eur,
+  COALESCE(ROUND(DIV0NULL((SUM(sc.space_cost_eur_per_campaign)), (SUM(hc.overstock_cu_day_1))), 2),
+           0)                                                      AS space_cost_eur_per_cu_eur,                    --> Divided by overstock at day +1 after SF promo
+  ROUND(AVG(mert.mert_days_per_cu), 2)                             AS mert_days_per_cu,
+  -- Reputational Damage
+  COALESCE(SUM(lmc.reputational_cost_of_unavailibility_eur),
+           0)                                                      AS reputational_cost_of_unavailibility_eur,
   -- -- Total costs
-  campaign_article_lost_margin_eur + campaign_extended_promo_cost_eur + campaign_clearing_promo_cost_eur
-    + campaign_waste_cost_eur + campaign_handling_cost_eur +
-  campaign_space_cost_eur                                                              AS total_cost_campaign_eur,
+  ROUND(campaign_article_lost_margin_eur + campaign_extended_promo_cost_eur + campaign_clearing_promo_cost_eur
+          + campaign_waste_cost_eur + campaign_handling_cost_eur +
+        campaign_space_cost_eur, 2)                                AS total_cost_campaign_eur,
   -- Over- and under-forecasted cost per item
-  extended_promo_cost_per_cu_eur + clearing_promo_cost_per_cu_eur
+  ROUND((extended_promo_cost_per_cu_eur + clearing_promo_cost_per_cu_eur
     + waste_cost_eur_per_cu_eur + handling_cost_eur_per_cu_eur +
-  space_cost_per_day_cu_eur                                                            AS total_cost_over_forecast_per_item_eur,
-  lost_margin_cost_per_cu_eur                                                          AS total_cost_under_forecast_per_item_eur,
--- Relative Impact of cost on total profit per KPI (cost of campaign compared to total profit in promo week)
-campaign_article_lost_margin_eur /
-SUM(lmc.campaign_art_promo_gross_margin_eur)                              AS relative_lost_margin_of_total_profit,
-(campaign_extended_promo_cost_eur + campaign_clearing_promo_cost_eur) /
-SUM(lmc.campaign_art_promo_gross_margin_eur)                              AS relative_extended_promo_cost_of_total_profit,
-campaign_waste_cost_eur / SUM(lmc.campaign_art_promo_gross_margin_eur)    AS relative_waste_cost_of_total_profit,
-campaign_handling_cost_eur / SUM(lmc.campaign_art_promo_gross_margin_eur) AS relative_handling_cost_of_total_profit,
-campaign_space_cost_eur / SUM(lmc.campaign_art_promo_gross_margin_eur)    AS relative_space_cost_of_total_profit,
--- Relative Impact of cost on total cost per KPI (cost of campaign compared to total cost of promo week)
-campaign_article_lost_margin_eur / total_cost_campaign_eur                AS relative_lost_margin_of_total_cost,
-(campaign_extended_promo_cost_eur + campaign_clearing_promo_cost_eur) /
-total_cost_campaign_eur                                                   AS relative_extended_promo_cost_of_total_cost,
-campaign_waste_cost_eur / total_cost_campaign_eur                         AS relative_waste_cost_of_total_cost,
-campaign_handling_cost_eur / total_cost_campaign_eur                      AS relative_handling_cost_of_total_cost,
-campaign_space_cost_eur / total_cost_campaign_eur                         AS relative_space_cost_of_total_cost
+         space_cost_eur_per_cu_eur),
+        2)                                                         AS total_cost_over_forecast_per_item_eur,
+  ROUND(lost_margin_cost_per_cu_eur, 2)                            AS total_cost_under_forecast_per_item_eur
 FROM campaign_first_and_last_week AS cflw
   INNER JOIN dim.dm_article AS dma
              ON dma.article_id = cflw.article_id
@@ -1116,6 +1184,7 @@ FROM campaign_first_and_last_week AS cflw
               AND sc.site_local_id = cflw.site_local_id
   LEFT JOIN kpi_mert AS mert
             ON mert.article_id = cflw.article_id
+WHERE cflw.first_week_of_promo_campaign >= public.f_get_key_week(DATEADD(MONTH, -12, CURRENT_DATE), 'UTC')
 GROUP BY
   GROUPING SETS ( (cflw.article_id, cflw.campaign_synthetic_key),
                   (cflw.article_id, cflw.campaign_synthetic_key, cflw.site_local_id) );
